@@ -456,10 +456,17 @@ def detect_source(url):
         return {"ats": "amazon", "key": "amazon", "label": "amazon.jobs"}
     if host == "careers.google.com" or (host.endswith("google.com") and "careers" in u.path):
         return {"ats": "google", "key": "google", "label": "Google Careers"}
+    if host in ("southasiacareers.deloitte.com", "careers.ltm.com"):
+        return {"ats": "rmk", "key": f"rmk:{host}", "label": "SuccessFactors", "host": host}
+    if host.endswith("capgemini.com") and "careers" in u.path:
+        return {"ats": "capgemini", "key": "capgemini", "label": "Capgemini Careers"}
+    if host == "careers.wipro.com":
+        return {"ats": "wipro", "key": "wipro", "label": "Wipro Careers"}
 
     raise ValueError("This careers site isn't supported. Links that work contain myworkdayjobs.com, "
                      "greenhouse.io, lever.co, ashbyhq.com, smartrecruiters.com, oraclecloud.com, "
-                     "amazon.jobs or google.com/about/careers.")
+                     "amazon.jobs, google.com/about/careers, capgemini.com/careers, "
+                     "careers.wipro.com, careers.ltm.com or southasiacareers.deloitte.com.")
 
 
 def workday_days(s):
@@ -723,13 +730,111 @@ def fetch_google(src, ctx):
     return out
 
 
+def fetch_rmk(src, ctx):
+    """SAP SuccessFactors RMK server-rendered search (Deloitte South Asia, LTIMindtree)."""
+    out, seen = [], set()
+    today = now_utc().date()
+    for page in range(5):
+        params = {"q": "", "sortColumn": "referencedate", "sortDirection": "desc", "startrow": page * 25}
+        if ctx.get("country") == "IND" and src["host"] == "careers.ltm.com":
+            params["locationsearch"] = "India"
+        page_html = http(f"https://{src['host']}/search/?" + urllib.parse.urlencode(params), want="text")
+        rows = re.findall(r'<tr[^>]*class="[^"]*data-row[^"]*"[^>]*>(.*?)</tr>', page_html, re.I | re.S)
+        ages = []
+        for r in rows:
+            m_link = (re.search(r'<a[^>]*href="([^"]*/job/[^"]*)"[^>]*class="[^"]*jobTitle-link[^"]*"[^>]*>(.*?)</a>', r, re.I | re.S)
+                      or re.search(r'<a[^>]*class="[^"]*jobTitle-link[^"]*"[^>]*href="([^"]*/job/[^"]*)"[^>]*>(.*?)</a>', r, re.I | re.S))
+            if not m_link:
+                continue
+            path, raw_title = html.unescape(m_link.group(1)), m_link.group(2)
+            if path in seen:
+                continue
+            seen.add(path)
+            m_loc = re.search(r'<td[^>]*class="colLocation[^"]*"[^>]*>(.*?)</td>', r, re.I | re.S)
+            m_date = re.search(r'<td[^>]*class="colDate[^"]*"[^>]*>(.*?)</td>', r, re.I | re.S)
+            loc = html_to_text(m_loc.group(1)) if m_loc else ""
+            loc = re.sub(r"(?:^|,\s*)IN$", lambda m: ", India" if "," in m.group(0) else "India", loc)
+            date_s = html_to_text(m_date.group(1)) if m_date else ""
+            try:
+                days = (today - datetime.strptime(date_s, "%b %d, %Y").date()).days
+            except ValueError:
+                days = None
+            ages.append(99 if days is None else days)
+            out.append(mkjob(path, html_to_text(raw_title), loc, f"https://{src['host']}{path}", age_days=days))
+        if len(rows) < 25 or (ages and max(ages) > ctx["days"]):
+            break
+    return out
+
+
+def detail_rmk(src, job):
+    page_html = http(f"https://{src['host']}{job['id']}", want="text")
+    m = re.search(r'class="jobdescription"[^>]*>(.*?)</div>', page_html, re.I | re.S)
+    return html_to_text(m.group(1)) if m else "", ""
+
+
+def fetch_capgemini(src, ctx):
+    base = "https://www.capgemini.com/wp-json/llm/v1/jobs?size=50"
+    if ctx.get("country") == "IND":
+        base += "&country_code=en-in"
+    first = http(f"{base}&page=1")
+    pages = min(int(first.get("total_pages") or 1), 25)
+    rest = []
+    if pages > 1:
+        with ThreadPoolExecutor(6) as ex:
+            rest = list(ex.map(lambda p: http(f"{base}&page={p}"), range(2, pages + 1)))
+    out, seen = [], set()
+    for data in [first] + rest:
+        for j in data.get("items") or []:
+            jid = j.get("id")
+            if not jid or jid in seen:
+                continue
+            seen.add(jid)
+            out.append(mkjob(jid, j.get("title"), j.get("location"), j.get("html_url")))
+    return out
+
+
+def detail_capgemini(src, job):
+    d = http("https://www.capgemini.com/wp-json/llm/v1/jobs/" + urllib.parse.quote(job["id"], safe="+"))
+    return html_to_text(f"{d.get('summary') or ''} {d.get('content') or ''}"), ""
+
+
+def fetch_wipro(src, ctx):
+    xml = http("https://careers.wipro.com/sitemap.xml", want="text")
+    out, seen = [], set()
+    want_ind = ctx.get("country") == "IND"
+    for url, slug, jid in re.findall(r"<loc>(https://careers\.wipro\.com/job/([^/]+)/(\d+)/)</loc>", xml):
+        if jid in seen:
+            continue
+        seen.add(jid)
+        s = html.unescape(urllib.parse.unquote(slug))
+        m_cc = re.search(r"-(IND|USA|GBR|CAN|AUS|DEU|PHL|SGP|MYS|MEX|POL|ROU|BRA|JPN|CHN|ARE|ZAF|LUX|NLD|FRA|CHE|SWE|IRL|FIN|NOR|DNK)(?:-.*)?$", s)
+        cc = m_cc.group(1) if m_cc else ""
+        if m_cc:
+            s = s[:m_cc.start()]
+        if want_ind and cc and cc != "IND":
+            continue
+        if want_ind and not cc and not strict_place_match(s.replace("-", " "), ctx.get("places") or ["india"]):
+            continue
+        parts = s.split("-", 1)
+        if len(parts) == 2 and parts[0]:
+            loc = f"{parts[0]}, {cc}" if cc else parts[0]
+            title = parts[1].replace("-", " ")
+        else:
+            loc = cc
+            title = s.replace("-", " ")
+        out.append(mkjob(jid, title, loc, url))
+    return out
+
+
 FETCHERS = {"workday": fetch_workday, "greenhouse": fetch_greenhouse, "lever": fetch_lever,
             "ashby": fetch_ashby, "smartrecruiters": fetch_smartrecruiters,
-            "oracle": fetch_oracle, "amazon": fetch_amazon, "google": fetch_google}
+            "oracle": fetch_oracle, "amazon": fetch_amazon, "google": fetch_google,
+            "rmk": fetch_rmk, "capgemini": fetch_capgemini, "wipro": fetch_wipro}
 DETAILS = {"workday": detail_workday, "greenhouse": detail_greenhouse,
-           "smartrecruiters": detail_smartrecruiters}
+           "smartrecruiters": detail_smartrecruiters, "rmk": detail_rmk,
+           "capgemini": detail_capgemini}
 # Sites where we read every open job (so any job we haven't seen is new).
-FULL_BOARD = {"greenhouse", "lever", "ashby", "smartrecruiters"}
+FULL_BOARD = {"greenhouse", "lever", "ashby", "smartrecruiters", "capgemini", "wipro"}
 
 
 # --------------------------------------------------------------------------- #
@@ -786,6 +891,16 @@ def country_hint(profile):
                     for l in locs if " ".join(_words(l)) not in ("remote",)):
         return "IND"
     return None
+
+
+def is_priority_job(j, profile):
+    plocs = profile.get("priority_locations") or []
+    return bool(plocs) and strict_place_match(j.get("location"), plocs)
+
+
+def job_sort_key(j, profile):
+    return (0 if is_priority_job(j, profile) else 1,
+            j["age_h"] if j.get("age_h") is not None else 1e9)
 
 
 def enrich(src, jobs, profile, state):
@@ -846,6 +961,7 @@ def check_source(src, profile, days, state, only_new):
         pool = [j for j in raw if recent(j, days)]
     locs = profile.get("locations") or []
     cand = [j for j in pool if title_ok(j["title"], profile) and loc_ok(j["location"], locs)]
+    cand.sort(key=lambda j: job_sort_key(j, profile))
     enrich(src, cand, profile, state)
     final = [j for j in cand if years_ok(j, profile) and loc_ok(j["location"], locs)]
     mark_seen(state, src["key"], raw)
@@ -869,7 +985,7 @@ def check_company(company, profile, days, state, only_new=False):
             jobs.setdefault(j["url"] or j["id"], j)
     if errors and not labels:
         raise errors[0]
-    final = sorted(jobs.values(), key=lambda j: j["age_h"] if j["age_h"] is not None else 1e9)
+    final = sorted(jobs.values(), key=lambda j: job_sort_key(j, profile))
     return " + ".join(dict.fromkeys(labels)), final, all(firsts)
 
 
@@ -1074,10 +1190,160 @@ def split_names(items):
 # --------------------------------------------------------------------------- #
 # Notifications
 # --------------------------------------------------------------------------- #
-def notify_desktop(title, msg):
+MAC_NOTIFIER_SWIFT = r"""
+import AppKit
+import UserNotifications
+
+class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    var handledNotificationClick = false
+    let dataDir = ProcessInfo.processInfo.environment["JOB_ALERT_HOME"] ?? (NSHomeDirectory() + "/.job-alert")
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--req"), idx + 1 < args.count {
+            postFromRequest(path: args[idx + 1])
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            if !self.handledNotificationClick {
+                self.openURL(self.readFallbackURL())
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+    func postFromRequest(path: String) {
+        guard let data = FileManager.default.contents(atPath: path),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            NSApp.terminate(nil)
+            return
+        }
+        try? FileManager.default.removeItem(atPath: path)
+        let title = obj["title"] as? String ?? "Job Alert"
+        let body = obj["body"] as? String ?? ""
+        let urlStr = obj["url"] as? String ?? ""
+
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else {
+                DispatchQueue.main.async { NSApp.terminate(nil) }
+                return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            if !urlStr.isEmpty {
+                content.userInfo = ["url": urlStr]
+            }
+            let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+            center.add(req) { _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        handledNotificationClick = true
+        let urlStr = (response.notification.request.content.userInfo["url"] as? String) ?? readFallbackURL()
+        openURL(urlStr)
+        completionHandler()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            NSApp.terminate(nil)
+        }
+    }
+
+    func readFallbackURL() -> String {
+        let p = dataDir + "/last_notify_url.txt"
+        if let s = try? String(contentsOfFile: p, encoding: .utf8) {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { return t }
+        }
+        return "file://" + dataDir + "/alerts.html"
+    }
+
+    func openURL(_ urlStr: String) {
+        if let url = URL(string: urlStr) ?? (urlStr.hasPrefix("/") ? URL(fileURLWithPath: urlStr) : nil) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
+"""
+
+MAC_NOTIFIER_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.jobalert.notifier</string>
+  <key>CFBundleName</key><string>Job Alert</string>
+  <key>CFBundleDisplayName</key><string>Job Alert</string>
+  <key>CFBundleExecutable</key><string>JobAlertNotifier</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>
+"""
+
+
+def _ensure_mac_notifier(rebuild=False):
+    app_dir = os.path.join(DATA_DIR, "app", "Job Alert.app")
+    bin_path = os.path.join(app_dir, "Contents", "MacOS", "JobAlertNotifier")
+    if os.path.exists(bin_path) and not rebuild:
+        return app_dir
+    if not (shutil.which("swiftc") and shutil.which("codesign")):
+        return None
+    try:
+        os.makedirs(os.path.dirname(bin_path), exist_ok=True)
+        with open(os.path.join(app_dir, "Contents", "Info.plist"), "w", encoding="utf-8") as f:
+            f.write(MAC_NOTIFIER_PLIST)
+        src_path = os.path.join(DATA_DIR, "app", "notifier.swift")
+        with open(src_path, "w", encoding="utf-8") as f:
+            f.write(MAC_NOTIFIER_SWIFT)
+        subprocess.run(["swiftc", src_path, "-o", bin_path, "-framework", "AppKit", "-framework", "UserNotifications"],
+                       check=True, capture_output=True, timeout=60)
+        subprocess.run(["codesign", "--force", "--deep", "--sign", "-", app_dir],
+                       check=True, capture_output=True, timeout=30)
+        return app_dir
+    except Exception:
+        return None
+
+
+def notify_desktop(title, msg, url=None):
     system = platform.system()
     try:
         if system == "Darwin":
+            target = url or (pathlib.Path(ALERTS_HTML).resolve().as_uri() if os.path.exists(ALERTS_HTML) else "")
+            if target:
+                os.makedirs(DATA_DIR, exist_ok=True)
+                with open(os.path.join(DATA_DIR, "last_notify_url.txt"), "w", encoding="utf-8") as f:
+                    f.write(target)
+            app_dir = _ensure_mac_notifier()
+            if app_dir:
+                req_path = os.path.join(DATA_DIR, f"notify_req_{os.getpid()}_{int(time.time() * 1000)}.json")
+                with open(req_path, "w", encoding="utf-8") as f:
+                    json.dump({"title": title, "body": msg, "url": target}, f)
+                subprocess.run(["open", "-n", "-g", "-a", app_dir, "--args", "--req", req_path],
+                               check=False, timeout=10, capture_output=True)
+                return
             esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')
             subprocess.run(["osascript", "-e", f'display notification "{esc(msg)}" with title '
                                                f'"{esc(title)}" sound name "Glass"'],
@@ -1117,24 +1383,30 @@ def notify_telegram(token, chat_id, text):
                            data=body, timeout=TIMEOUT).read()
 
 
-def send_alerts(cfg, company, jobs, people):
+def send_alerts(cfg, company, jobs, people, priority=False):
+    profile = cfg.get("profile") or {}
+    jobs = sorted(jobs, key=lambda j: job_sort_key(j, profile))
+    is_pri = priority or any(is_priority_job(j, profile) for j in jobs)
+    prefix = "[Priority] " if is_pri else ""
     n = cfg.get("notify") or {}
     if n.get("desktop", True):
         first = jobs[0]
         more = f" (+{len(jobs) - 1} more)" if len(jobs) > 1 else ""
-        notify_desktop(f"New job at {company}", f"{first['title']}{more}. Open alerts.html for links.")
+        click_url = first["url"] if len(jobs) == 1 and first.get("url") else pathlib.Path(ALERTS_HTML).resolve().as_uri()
+        hint = "Click to open apply link." if len(jobs) == 1 and first.get("url") else "Click to open alerts.html."
+        notify_desktop(f"{prefix}New job at {company}", f"{first['title']}{more}. {hint}", url=click_url)
     for j in jobs[:5]:
         msg = f"{j['title']}\n{j['location']}".strip()
         if n.get("ntfy_topic"):
             try:
-                notify_ntfy(n["ntfy_topic"], f"New job at {company}", msg, j["url"], people[:2])
+                notify_ntfy(n["ntfy_topic"], f"{prefix}New job at {company}", msg, j["url"], people[:2])
             except Exception as e:
                 log(f"(ntfy failed: {e})")
         if n.get("telegram_bot_token") and n.get("telegram_chat_id"):
             try:
                 ppl = "\n".join(f"{label}: {link}" for label, link in people)
                 notify_telegram(n["telegram_bot_token"], n["telegram_chat_id"],
-                                f"New job at {company}\n{msg}\nApply: {j['url']}\n\n{ppl}")
+                                f"{prefix}New job at {company}\n{msg}\nApply: {j['url']}\n\n{ppl}")
             except Exception as e:
                 log(f"(telegram failed: {e})")
 
@@ -1153,6 +1425,7 @@ h2{font-size:17px;margin:0 0 8px}h2 small{font-weight:400;color:#5a6374;font-siz
 .t{font-weight:600}.meta{color:#5a6374;font-size:13px}
 .tag{display:inline-block;border-radius:4px;padding:0 6px;font-size:12px;margin-left:6px;background:#e6f2ea;color:#1d6a3a}
 .tag.y{background:#fbefdf;color:#86500f}
+.tag.p{background:#e8effd;color:#1d5dbd}
 a.b{display:inline-block;margin:6px 8px 0 0;padding:4px 11px;border-radius:6px;border:1px solid #c8d0db;
     text-decoration:none;color:#1c2330;font-size:13px}
 a.b.apply{background:#1d5dbd;border-color:#1d5dbd;color:#fff}
@@ -1164,7 +1437,11 @@ details{margin-top:8px}summary{cursor:pointer;color:#5a6374}
 
 def _job_html(j, profile):
     e = html.escape
-    tags = f'<span class="tag">{e(age_label(j))}</span>'
+    tags = ""
+    if is_priority_job(j, profile):
+        plabel = ", ".join(p.title() for p in (profile.get("priority_locations") or [])) or "Priority"
+        tags += f'<span class="tag p">{e(plabel)}</span>'
+    tags += f'<span class="tag">{e(age_label(j))}</span>'
     if j.get("min_years") is not None:
         cls = "tag" if years_ok(j, profile) else "tag y"
         tags += f'<span class="{cls}">asks for {j["min_years"]}+ yrs</span>'
@@ -1181,19 +1458,23 @@ def _people_html(people):
 
 def write_results_html(path, heading, subtitle, blocks, profile):
     e = html.escape
-    with_jobs = [b for b in blocks if b["jobs"]]
-    without = [b for b in blocks if not b["jobs"]]
+    pri_with = [b for b in blocks if b.get("priority") and b["jobs"]]
+    pri_without = [b for b in blocks if b.get("priority") and not b["jobs"]]
+    other_with = [b for b in blocks if not b.get("priority") and b["jobs"]]
+    other_without = [b for b in blocks if not b.get("priority") and not b["jobs"]]
     parts = [f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
              f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
              f"<title>{e(heading)}</title><style>{CSS}</style></head><body><main>"
              f"<h1>{e(heading)}</h1><p class='sub'>{e(subtitle)}</p>"]
-    for b in with_jobs:
-        parts.append(f"<section><h2>{e(b['name'])} <small>{len(b['jobs'])} job(s) &middot; "
+    for b in pri_with + other_with:
+        badge = '<span class="tag p">Priority</span>' if b.get("priority") else ""
+        parts.append(f"<section><h2>{e(b['name'])}{badge} <small>{len(b['jobs'])} job(s) &middot; "
                      f"{e(b.get('label', ''))}</small></h2>")
         parts += [_job_html(j, profile) for j in b["jobs"]]
         parts.append(_people_html(b["people"]) + "</section>")
-    for b in without:
-        parts.append(f"<section><h2>{e(b['name'])} <small>{e(b.get('label', ''))}</small></h2>")
+    for b in pri_without + other_without:
+        badge = '<span class="tag p">Priority</span>' if b.get("priority") else ""
+        parts.append(f"<section><h2>{e(b['name'])}{badge} <small>{e(b.get('label', ''))}</small></h2>")
         link = (f" <a href='{e(b['careers'])}' target='_blank' rel='noopener'>Open their careers page</a>"
                 if b.get("careers") else "")
         if b.get("error"):
@@ -1218,10 +1499,11 @@ def write_alerts_html(state, profile):
                        by_company or [{"name": "No alerts yet", "jobs": [], "people": []}], profile)
 
 
-def print_block(b, show_empty):
+def print_block(b, show_empty, profile=None):
     if not b["jobs"] and not show_empty:
         return
-    print(f"\n== {b['name']} ==  " + (f"{len(b['jobs'])} job(s)" if b["jobs"] else
+    pri = " [PRIORITY]" if b.get("priority") else ""
+    print(f"\n== {b['name']}{pri} ==  " + (f"{len(b['jobs'])} job(s)" if b["jobs"] else
                                       ("could not check" if b.get("error") else
                                        "can't read this careers site" if b.get("unsupported") else
                                        "no matching jobs")))
@@ -1231,7 +1513,8 @@ def print_block(b, show_empty):
         print(f"   Careers page: {b['careers']}")
     for j in b["jobs"]:
         extra = f"  |  asks for {j['min_years']}+ yrs" if j.get("min_years") is not None else ""
-        print(f" * {j['title']}")
+        ptag = " [PRIORITY LOCATION]" if profile and is_priority_job(j, profile) else ""
+        print(f" * {j['title']}{ptag}")
         print(f"   {j['location'] or 'Location not shown'}  |  {age_label(j)}{extra}")
         print(f"   Apply: {j['url']}")
     print("   Ask for a referral (LinkedIn):")
@@ -1248,8 +1531,10 @@ def open_file(path):
 
 def run_checks(companies, profile, days, state, progress=True):
     blocks = []
-    for c in companies:
-        b = {"name": c["name"], "jobs": [], "people": people_links(c["name"], profile)}
+    ordered = sorted(companies, key=lambda c: 0 if c.get("priority") else 1)
+    for c in ordered:
+        b = {"name": c["name"], "jobs": [], "people": people_links(c["name"], profile),
+             "priority": bool(c.get("priority"))}
         urls = company_urls(c)
         if not urls:
             b.update(unsupported=True, careers=c.get("careers", ""))
@@ -1290,7 +1575,7 @@ def cmd_today(args, cfg):
     save_state(state)
     total = sum(len(b["jobs"]) for b in blocks)
     for b in blocks:
-        print_block(b, show_empty=False)
+        print_block(b, show_empty=False, profile=cfg["profile"])
     print(f"\n{total} matching job(s). {describe_profile(cfg['profile'], days)}")
     if total == 0:
         print("Nothing new yet. Try  today --days 7  to see the past week.")
@@ -1329,7 +1614,7 @@ def cmd_search(args, cfg):
     blocks = run_checks(companies, profile, days, state)
     save_state(state)
     for b in blocks:
-        print_block(b, show_empty=True)
+        print_block(b, show_empty=True, profile=profile)
     print(f"\n{describe_profile(profile, days)}")
     if not any(b["jobs"] for b in blocks):
         print("Nothing in that period. Try  --days 7  to see the past week.")
@@ -1353,7 +1638,7 @@ def cmd_run(args, cfg):
     state = load_state()
     profile = cfg["profile"]
     found = 0
-    for c in cfg["companies"]:
+    for c in sorted(cfg["companies"], key=lambda x: 0 if x.get("priority") else 1):
         if not company_urls(c):
             continue
         try:
@@ -1372,7 +1657,7 @@ def cmd_run(args, cfg):
                 log(f"  NEW {j['title']} | {j['location']} | {j['url']}")
                 state["alerts"].append({"company": c["name"], "when": when, "job": j, "people": people})
             write_alerts_html(state, profile)
-            send_alerts(cfg, c["name"], new, people)
+            send_alerts(cfg, c["name"], new, people, priority=bool(c.get("priority")))
             found += len(new)
         save_state(state)
     save_state(state)
@@ -1411,17 +1696,25 @@ def parse_roles(ans):
     return picks, (picks[0] if picks else "software engineer")
 
 
-def add_companies(names, cfg):
+def add_companies(names, cfg, priority=False):
     directory = load_directory()
     have = {norm_name(c["name"]) for c in cfg["companies"]}
     for name in names:
         if norm_name(name) in have:
-            print(f"  {name}: already watching")
+            if priority:
+                for c in cfg["companies"]:
+                    if norm_name(c["name"]) == norm_name(name):
+                        c["priority"] = True
+                print(f"  {name}: marked as priority")
+            else:
+                print(f"  {name}: already watching")
             continue
         c = resolve_company(name, directory, ask_user=interactive())
         if not c:
             print(f"  {name}: not in the built-in list. Run  find \"{name}\"  to look for its job board.")
             continue
+        if priority:
+            c["priority"] = True
         cfg["companies"].append(c)
         have.add(norm_name(c["name"]))
         status = (f"OK ({detect_source(company_urls(c)[0])['label']})" if company_urls(c)
@@ -1431,11 +1724,13 @@ def add_companies(names, cfg):
 
 
 def cmd_add(args, cfg):
+    priority = getattr(args, "priority", False)
     if not args.url:
-        add_companies(split_names(args.company), cfg)
+        add_companies(split_names(args.company), cfg, priority=priority)
         return
     # One company with a link the student gave (any job page from its careers site).
     name = " ".join(args.company).strip(" ,")
+    existing = next((x for x in cfg["companies"] if norm_name(x["name"]) == norm_name(name)), None)
     try:
         src = detect_source(args.url)
         c = {"name": name, "url": args.url.strip()}
@@ -1444,6 +1739,8 @@ def cmd_add(args, cfg):
         print(f"  Saved {name} with LinkedIn links only; the script can't read that careers site.")
         c = {"name": name, "url": None, "careers": args.url.strip()}
         src = None
+    if priority or (existing and existing.get("priority")):
+        c["priority"] = True
     if src:
         try:
             jobs = FETCHERS[src["ats"]](src, {"days": 1, "country": country_hint(cfg.get("profile") or {}),
@@ -1494,9 +1791,10 @@ def cmd_remove(args, cfg):
 def cmd_companies(args, cfg):
     if not cfg["companies"]:
         print("No companies yet. Add some with:  add Google, Amazon, Stripe")
-    for c in cfg["companies"]:
+    for c in sorted(cfg["companies"], key=lambda x: 0 if x.get("priority") else 1):
         how = detect_source(company_urls(c)[0])["label"] if company_urls(c) else "LinkedIn links only"
-        print(f"  {c['name']:30} {how}")
+        pri = " [Priority]" if c.get("priority") else ""
+        print(f"  {c['name']:30} {how}{pri}")
 
 
 SETUP_FLAGS = ("role", "exp", "loc", "college", "companies", "background")
@@ -1621,6 +1919,7 @@ def cmd_install(args, cfg):
     # A stable path (e.g. /opt/homebrew/bin/python3) survives Python upgrades better.
     py = sys.executable if system == "Windows" else (shutil.which("python3") or sys.executable)
     if system == "Darwin":
+        _ensure_mac_notifier(rebuild=True)
         plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -1712,6 +2011,7 @@ def main():
     a = sub.add_parser("add", help="start watching companies")
     a.add_argument("company", nargs="+")
     a.add_argument("--url", help="a job link from the company's careers site (for one company)")
+    a.add_argument("--priority", action="store_true", help="prioritize this company in checks and results")
     sub.add_parser("find", help="look a company up without changing anything").add_argument("company", nargs="+")
     sub.add_parser("remove").add_argument("company", nargs="+")
     for name in ("companies", "install", "uninstall", "run", "watch", "test-notify"):
